@@ -1,0 +1,4 @@
+requests
+beautifulsoup4
+lingua-language-detector>=1.3
+lxml

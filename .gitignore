@@ -1,0 +1,18 @@
+# crawler output: databases, logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+nohup.out
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
