@@ -3,14 +3,23 @@ import hashlib
 import logging
 import re
 import sqlite3
+import threading
 import time
 import urllib.robotparser
+import warnings
 from datetime import datetime, timezone
 from urllib.parse import urldefrag, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from lingua import Language, LanguageDetectorBuilder
+from requests.adapters import HTTPAdapter
+
+try:
+    from bs4 import XMLParsedAsHTMLWarning
+    warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+except ImportError:
+    pass
 
 USER_AGENT = "UniResearchBot/0.1 (student crawler, NCKU course; contact: 257209@edu.p.lodz.pl)"
 MIN_CHARS = 300
@@ -18,9 +27,11 @@ MIN_POLISH_CONFIDENCE = 0.8
 MAX_PAGES_PER_DOMAIN = 3000
 MAX_FAILS_PER_DOMAIN = 5
 
-SKIP_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".zip", ".rar", ".7z",
-                   ".mp3", ".mp4", ".avi", ".mov", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-                   ".exe", ".dmg", ".iso", ".css", ".js", ".xml", ".rss", ".json")
+SKIP_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".zip", ".rar", ".7z",
+    ".mp3", ".mp4", ".avi", ".mov", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".exe", ".dmg", ".iso", ".css", ".js", ".xml", ".rss", ".json",
+)
 
 BAD_URL = re.compile(
     r"[?&](sort|order|filter|sid|session|phpsessid|replytocom|share|print|format|lang|date)="
@@ -29,11 +40,14 @@ BAD_URL = re.compile(
     re.I,
 )
 
+SPACE_BEFORE_PUNCT = re.compile(r"\s+([.,!?;:%)\]])")
+SPACE_AFTER_OPEN = re.compile(r"([(\[„])\s+")
+
 DETECTOR = LanguageDetectorBuilder.from_languages(
     Language.POLISH, Language.ENGLISH, Language.GERMAN, Language.RUSSIAN, Language.UKRAINIAN,
     Language.CZECH, Language.SLOVAK, Language.LITHUANIAN, Language.FRENCH, Language.SPANISH,
     Language.ITALIAN,
-).build()
+).with_preloaded_language_models().build()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pages (
@@ -62,51 +76,141 @@ CREATE INDEX IF NOT EXISTS idx_pages_domain ON pages(domain);
 log = logging.getLogger("crawler")
 
 
+def clean_text_spacing(text: str) -> str:
+    text = SPACE_BEFORE_PUNCT.sub(r"\1", text)
+    text = SPACE_AFTER_OPEN.sub(r"\1", text)
+    return text.strip()
+
+
 class Crawler:
-    def __init__(self, db_path, delay, domain_delay):
-        self.db = sqlite3.connect(db_path)
+    def __init__(self, db_path, delay, domain_delay, probe_url):
+        self.db = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.executescript(SCHEMA)
         self.delay = delay
         self.domain_delay = domain_delay
-        self.session = requests.Session()
-        self.session.headers["User-Agent"] = USER_AGENT
+        self.probe_url = probe_url
+        self.local = threading.local()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.online = threading.Event()
+        self.online.set()
         self.robots = {}
+        self.robots_failed = set()
+        self.crawl_delays = {}
         self.last_visit = {}
+        self.in_flight = set()
         self.fails = {}
         self.banned = set()
         self.errors_in_a_row = 0
+        self.visited = 0
+        self.saved = 0
+        self.started = time.time()
         self.queued = dict(self.db.execute("SELECT domain, COUNT(*) FROM queue GROUP BY domain"))
 
+    @property
+    def session(self):
+        if not hasattr(self.local, "session"):
+            s = requests.Session()
+            s.headers["User-Agent"] = USER_AGENT
+            adapter = HTTPAdapter(pool_connections=2, pool_maxsize=1)
+            s.mount("http://", adapter)
+            s.mount("https://", adapter)
+            self.local.session = s
+        return self.local.session
+
     def add_url(self, url, depth):
-        domain = urlparse(url).netloc
-        if self.queued.get(domain, 0) >= MAX_PAGES_PER_DOMAIN or domain in self.banned:
+        domain = urlparse(url).netloc.lower()
+        if not domain or self.queued.get(domain, 0) >= MAX_PAGES_PER_DOMAIN or domain in self.banned:
             return
-        cur = self.db.execute("INSERT OR IGNORE INTO queue (url, domain, depth) VALUES (?, ?, ?)",
-                              (url, domain, depth))
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO queue (url, domain, depth) VALUES (?, ?, ?)",
+            (url, domain, depth),
+        )
         if cur.rowcount:
             self.queued[domain] = self.queued.get(domain, 0) + 1
 
     def next_url(self):
-        now = time.time()
-        busy = [d for d, t in self.last_visit.items() if now - t < self.wait_for(d)]
-        busy += list(self.banned)
-        marks = ",".join("?" * len(busy))
-        sql = "SELECT id, url, domain, depth FROM queue WHERE done = 0"
-        if busy:
-            sql += f" AND domain NOT IN ({marks})"
-        return self.db.execute(sql + " ORDER BY depth, id LIMIT 1", busy).fetchone()
+        with self.lock:
+            now = time.time()
+            busy = [d for d, t in list(self.last_visit.items()) if now - t < self.wait_for(d)]
+            busy += list(self.banned)
+            busy += list(self.in_flight)
+            busy = list(dict.fromkeys(busy))
+            marks = ",".join("?" * len(busy))
+            sql = "SELECT id, url, domain, depth FROM queue WHERE done = 0"
+            if busy:
+                sql += f" AND domain NOT IN ({marks})"
+            row = self.db.execute(sql + " ORDER BY depth, id LIMIT 1", busy).fetchone()
+            if row:
+                domain = row[2].lower()
+                self.db.execute("UPDATE queue SET done = 1 WHERE id = ?", (row[0],))
+                self.db.commit()
+                self.in_flight.add(domain)
+                return (row[0], row[1], domain, row[3])
+            return None
+
+    def nothing_left(self):
+        with self.lock:
+            banned = list(self.banned)
+            sql = "SELECT 1 FROM queue WHERE done = 0"
+            if banned:
+                sql += f" AND domain NOT IN ({','.join('?' * len(banned))})"
+            todo = self.db.execute(sql + " LIMIT 1", banned).fetchone()
+            return todo is None and not self.in_flight
 
     def wait_for(self, domain):
-        rp = self.robots.get(domain)
-        crawl_delay = rp.crawl_delay(USER_AGENT) if rp else None
-        return max(self.domain_delay, float(crawl_delay or 0))
+        return max(self.domain_delay, self.crawl_delays.get(domain, 0.0))
+
+    def fail(self, domain):
+        with self.lock:
+            self.fails[domain] = self.fails.get(domain, 0) + 1
+            if self.fails[domain] >= MAX_FAILS_PER_DOMAIN and domain not in self.banned:
+                log.warning("skipping %s from now on", domain)
+                self.banned.add(domain)
+
+    def network_ok(self):
+        try:
+            r = requests.get(self.probe_url, timeout=10, headers={"User-Agent": USER_AGENT})
+            return r.status_code < 500
+        except requests.RequestException:
+            return False
+
+    def count_error(self):
+        with self.lock:
+            self.errors_in_a_row += 1
+            if self.errors_in_a_row < 20 or not self.online.is_set():
+                return
+            self.online.clear()
+        log.warning("20 errors in a row, checking the connection")
+        waited = False
+        while not self.stop.is_set() and not self.network_ok():
+            waited = True
+            log.warning("no connection, checking again in 10 s")
+            self.stop.wait(10)
+        failed = list(self.robots_failed)
+        with self.lock:
+            if waited:
+                self.fails.clear()
+                self.banned.clear()
+                for domain in failed:
+                    self.robots.pop(domain, None)
+            self.robots_failed.clear()
+            self.errors_in_a_row = 0
+            self.online.set()
+        if waited:
+            log.info("connection works again, continuing")
+        else:
+            log.info("connection is fine, those were just broken sites")
 
     def allowed(self, url):
         parts = urlparse(url)
-        domain = parts.netloc
+        domain = parts.netloc.lower()
         if domain not in self.robots:
             rp = urllib.robotparser.RobotFileParser()
+            failed = False
             try:
                 r = self.session.get(f"{parts.scheme}://{domain}/robots.txt", timeout=15)
                 if r.status_code == 200:
@@ -117,38 +221,49 @@ class Crawler:
                     rp.disallow_all = True
             except requests.RequestException:
                 rp.disallow_all = True
-            self.robots[domain] = rp
-            time.sleep(self.delay)
+                failed = True
+            with self.lock:
+                self.robots[domain] = rp
+                self.crawl_delays[domain] = float(rp.crawl_delay(USER_AGENT) or 0)
+                self.last_visit[domain] = time.time()
+            if failed:
+                with self.lock:
+                    self.robots_failed.add(domain)
+                self.count_error()
+            else:
+                with self.lock:
+                    self.errors_in_a_row = 0
+            if self.domain_delay:
+                time.sleep(self.domain_delay)
         return self.robots[domain].can_fetch(USER_AGENT, url)
 
     def fetch(self, url):
-        domain = urlparse(url).netloc
-        self.last_visit[domain] = time.time()
+        domain = urlparse(url).netloc.lower()
         try:
             r = self.session.get(url, timeout=20)
         except requests.RequestException as e:
-            log.info("error %s: %s", url, type(e).__name__)
-            self.errors_in_a_row += 1
-            if self.errors_in_a_row >= 20:
-                log.warning("20 errors in a row, maybe we are blocked. Waiting 5 minutes")
-                time.sleep(300)
-                self.errors_in_a_row = 0
+            log.info("error %s: %s: %s", url, type(e).__name__, str(e)[-120:])
+            self.fail(domain)
+            self.count_error()
             return None
-        self.errors_in_a_row = 0
+        finally:
+            with self.lock:
+                self.last_visit[domain] = time.time()
+
+        with self.lock:
+            self.errors_in_a_row = 0
 
         if r.status_code in (403, 429):
-            self.fails[domain] = self.fails.get(domain, 0) + 1
             log.warning("%d from %s", r.status_code, url)
+            self.fail(domain)
             if r.status_code == 429:
-                time.sleep(60)
-            if self.fails[domain] >= MAX_FAILS_PER_DOMAIN:
-                log.warning("skipping %s from now on", domain)
-                self.banned.add(domain)
+                self.stop.wait(60)
             return None
         if r.status_code != 200:
             return None
-        self.fails[domain] = 0
-        if "text/html" not in r.headers.get("Content-Type", ""):
+        with self.lock:
+            self.fails[domain] = 0
+        if "text/html" not in r.headers.get("Content-Type", "").lower():
             return None
         if len(r.content) > 5_000_000:
             return None
@@ -157,7 +272,7 @@ class Crawler:
     def save(self, url, soup):
         for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "aside", "form"]):
             tag.decompose()
-        paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
+        paragraphs = [clean_text_spacing(p.get_text(" ", strip=True)) for p in soup.find_all("p")]
         text = "\n".join(p for p in paragraphs if len(p) >= 40)
         if len(text) < MIN_CHARS:
             return False
@@ -166,15 +281,26 @@ class Crawler:
         if confidence < MIN_POLISH_CONFIDENCE:
             return False
 
-        title = soup.title.get_text(strip=True) if soup.title else None
+        title = clean_text_spacing(soup.title.get_text(strip=True)) if soup.title and soup.title.string else None
         text_hash = hashlib.md5(" ".join(text.lower().split()).encode()).hexdigest()
-        self.db.execute(
-            "INSERT OR IGNORE INTO pages (url, domain, title, text, n_chars, n_words, polish_confidence,"
-            " text_hash, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (url, urlparse(url).netloc, title, text, len(text), len(text.split()), round(confidence, 4),
-             text_hash, datetime.now(timezone.utc).isoformat(timespec="seconds")),
-        )
-        return True
+        domain = urlparse(url).netloc.lower()
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO pages (url, domain, title, text, n_chars, n_words, polish_confidence,"
+                " text_hash, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    url,
+                    domain,
+                    title,
+                    text,
+                    len(text),
+                    len(text.split()),
+                    round(confidence, 4),
+                    text_hash,
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ),
+            )
+            return cur.rowcount > 0
 
     def find_links(self, base_url, soup):
         links = []
@@ -187,52 +313,105 @@ class Crawler:
             links.append(url)
         return links
 
-    def run(self, seeds, hours, max_pages):
-        for url in seeds:
-            self.add_url(url, 0)
-        self.db.commit()
+    def handle(self, url, domain, depth):
+        if domain in self.banned or not self.allowed(url):
+            return
+        r = self.fetch(url)
+        with self.lock:
+            self.visited += 1
+            visited = self.visited
 
-        end = time.time() + hours * 3600 if hours else None
-        visited = saved = 0
-        while True:
-            if end and time.time() > end:
-                log.info("time limit reached")
-                break
-            if max_pages and visited >= max_pages:
-                log.info("page limit reached")
-                break
+        links = []
+        is_polish = False
+        if r is not None:
+            soup = BeautifulSoup(r.content, "html.parser")
+            links = self.find_links(r.url, soup)
+            is_polish = self.save(r.url, soup)
 
-            row = self.next_url()
+        with self.lock:
+            self.saved += is_polish
+            if r is not None and (is_polish or depth == 0):
+                for link in links:
+                    self.add_url(link, depth + 1)
+            self.db.commit()
+
+        if visited % 50 == 0:
+            with self.lock:
+                left = self.db.execute("SELECT COUNT(*) FROM queue WHERE done = 0").fetchone()[0]
+                active = len(self.in_flight)
+            hours = max(time.time() - self.started, 1) / 3600
+            log.info(
+                "visited=%d saved=%d in_queue=%d active_sites=%d speed=%.0f saved/hour",
+                visited, self.saved, left, active, self.saved / hours,
+            )
+
+    def worker(self):
+        while not self.stop.is_set():
+            if not self.online.wait(1):
+                continue
+            try:
+                row = self.next_url()
+                empty = row is None and self.nothing_left()
+            except Exception:
+                log.exception("could not get the next url")
+                time.sleep(1)
+                continue
             if row is None:
-                if not self.db.execute("SELECT 1 FROM queue WHERE done = 0 LIMIT 1").fetchone():
+                if empty:
                     log.info("queue is empty")
+                    self.stop.set()
                     break
                 time.sleep(0.5)
                 continue
 
             qid, url, domain, depth = row
-            self.db.execute("UPDATE queue SET done = 1 WHERE id = ?", (qid,))
-            if domain in self.banned or not self.allowed(url):
-                continue
+            try:
+                self.handle(url, domain, depth)
+            except Exception:
+                log.exception("unexpected error on %s", url)
+            finally:
+                with self.lock:
+                    self.last_visit[domain] = time.time()
+                    self.in_flight.discard(domain)
+            if self.delay:
+                time.sleep(self.delay)
 
-            r = self.fetch(url)
-            visited += 1
-            if r is not None:
-                soup = BeautifulSoup(r.content, "html.parser")
-                links = self.find_links(r.url, soup)
-                is_polish = self.save(r.url, soup)
-                saved += is_polish
-                if is_polish or depth == 0:
-                    for link in links:
-                        self.add_url(link, depth + 1)
+    def run(self, seeds, hours, max_pages, n_threads):
+        with self.lock:
+            for url in seeds:
+                clean = urldefrag(url)[0]
+                if clean.startswith(("http://", "https://")) and len(clean) <= 300:
+                    self.add_url(clean, 0)
             self.db.commit()
 
-            if visited % 50 == 0:
-                left = self.db.execute("SELECT COUNT(*) FROM queue WHERE done = 0").fetchone()[0]
-                log.info("visited=%d saved=%d in_queue=%d", visited, saved, left)
-            time.sleep(self.delay)
+        self.started = time.time()
+        end = time.time() + hours * 3600 if hours else None
+        threads = [
+            threading.Thread(target=self.worker, name=f"worker-{i}", daemon=True)
+            for i in range(n_threads)
+        ]
+        for t in threads:
+            t.start()
+        log.info("started %d threads", n_threads)
 
-        log.info("finished: visited=%d saved=%d", visited, saved)
+        try:
+            while not self.stop.is_set():
+                time.sleep(1)
+                if end and time.time() > end:
+                    log.info("time limit reached")
+                    break
+                if max_pages and self.visited >= max_pages:
+                    log.info("page limit reached")
+                    break
+                if not any(t.is_alive() for t in threads):
+                    log.error("all worker threads stopped")
+                    break
+        finally:
+            self.stop.set()
+            for t in threads:
+                t.join()
+
+        log.info("finished: visited=%d saved=%d", self.visited, self.saved)
 
 
 def main():
@@ -241,24 +420,31 @@ def main():
     parser.add_argument("--max-pages", type=int, default=0, help="stop after this many pages, 0 = no limit")
     parser.add_argument("--db", default="polish_corpus.db")
     parser.add_argument("--seeds", default="seeds.txt")
-    parser.add_argument("--delay", type=float, default=1.0, help="seconds to sleep after every request")
-    parser.add_argument("--domain-delay", type=float, default=3.0, help="min seconds between requests to one site")
+    parser.add_argument("--threads", type=int, default=32, help="number of worker threads, each works on a different site")
+    parser.add_argument("--delay", type=float, default=0.0, help="seconds each thread sleeps after every request")
+    parser.add_argument("--domain-delay", type=float, default=1.0, help="min seconds between requests to one site")
+    parser.add_argument("--probe-url", default="https://pl.wikipedia.org/robots.txt",
+                        help="page used to check whether the internet works after many errors in a row")
     parser.add_argument("--log", help="write the log to this file")
     args = parser.parse_args()
 
-    logging.basicConfig(filename=args.log, level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        filename=args.log,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
     with open(args.seeds, encoding="utf-8") as f:
         seeds = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
-    crawler = Crawler(args.db, args.delay, args.domain_delay)
+    crawler = Crawler(args.db, args.delay, args.domain_delay, args.probe_url)
     try:
-        crawler.run(seeds, args.hours, args.max_pages)
+        crawler.run(seeds, args.hours, args.max_pages, args.threads)
     except KeyboardInterrupt:
         log.info("stopped by user, run again to continue")
     finally:
-        crawler.db.commit()
-        crawler.db.close()
+        with crawler.lock:
+            crawler.db.commit()
+            crawler.db.close()
 
 
 if __name__ == "__main__":
