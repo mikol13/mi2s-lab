@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import logging
 import re
+import signal
 import sqlite3
 import threading
 import time
@@ -76,6 +77,23 @@ CREATE INDEX IF NOT EXISTS idx_pages_domain ON pages(domain);
 log = logging.getLogger("crawler")
 
 
+class RateLimiter:
+    def __init__(self, per_second):
+        self.interval = 1.0 / per_second if per_second > 0 else 0.0
+        self.lock = threading.Lock()
+        self.next_time = 0.0
+
+    def wait(self, stop: threading.Event):
+        if not self.interval:
+            return
+        with self.lock:
+            now = time.monotonic()
+            t = max(now, self.next_time)
+            self.next_time = t + self.interval
+        if t > now:
+            stop.wait(t - now)
+
+
 def clean_text_spacing(text: str) -> str:
     text = SPACE_BEFORE_PUNCT.sub(r"\1", text)
     text = SPACE_AFTER_OPEN.sub(r"\1", text)
@@ -83,7 +101,8 @@ def clean_text_spacing(text: str) -> str:
 
 
 class Crawler:
-    def __init__(self, db_path, delay, domain_delay, probe_url):
+    def __init__(self, db_path, delay, domain_delay, probe_url, max_rps=8.0, new_sites_per_min=15,
+                 max_offline_min=30, max_fails_per_min=10):
         self.db = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -92,6 +111,13 @@ class Crawler:
         self.delay = delay
         self.domain_delay = domain_delay
         self.probe_url = probe_url
+        self.limiter = RateLimiter(max_rps)
+        self.new_sites_per_min = new_sites_per_min
+        self.new_site_times = []
+        self.max_offline = max_offline_min * 60
+        self.max_fails_per_min = max_fails_per_min
+        self.fail_times = []
+        self.contacted = set()
         self.local = threading.local()
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -139,18 +165,32 @@ class Crawler:
             busy += list(self.banned)
             busy += list(self.in_flight)
             busy = list(dict.fromkeys(busy))
-            marks = ",".join("?" * len(busy))
-            sql = "SELECT id, url, domain, depth FROM queue WHERE done = 0"
-            if busy:
-                sql += f" AND domain NOT IN ({marks})"
-            row = self.db.execute(sql + " ORDER BY depth, id LIMIT 1", busy).fetchone()
-            if row:
+            self.new_site_times = [t for t in self.new_site_times if now - t < 60]
+            self.fail_times = [t for t in self.fail_times if now - t < 60]
+            may_open_new = (len(self.new_site_times) < self.new_sites_per_min
+                            and len(self.fail_times) < self.max_fails_per_min)
+            deferred = []
+            while True:
+                skip = busy + deferred
+                sql = "SELECT id, url, domain, depth FROM queue WHERE done = 0"
+                if skip:
+                    sql += f" AND domain NOT IN ({','.join('?' * len(skip))})"
+                row = self.db.execute(sql + " ORDER BY depth, id LIMIT 1", skip).fetchone()
+                if row is None:
+                    return None
                 domain = row[2].lower()
+                if domain not in self.robots and not may_open_new:
+                    deferred.append(row[2])
+                    if len(deferred) >= 50:
+                        return None
+                    continue
                 self.db.execute("UPDATE queue SET done = 1 WHERE id = ?", (row[0],))
                 self.db.commit()
                 self.in_flight.add(domain)
+                if domain not in self.robots and domain not in self.contacted:
+                    self.new_site_times.append(now)
+                self.contacted.add(domain)
                 return (row[0], row[1], domain, row[3])
-            return None
 
     def nothing_left(self):
         with self.lock:
@@ -171,6 +211,10 @@ class Crawler:
                 log.warning("skipping %s from now on", domain)
                 self.banned.add(domain)
 
+    def note_fail(self):
+        with self.lock:
+            self.fail_times.append(time.time())
+
     def network_ok(self):
         try:
             r = requests.get(self.probe_url, timeout=10, headers={"User-Agent": USER_AGENT})
@@ -186,10 +230,20 @@ class Crawler:
             self.online.clear()
         log.warning("20 errors in a row, checking the connection")
         waited = False
+        down_since = time.time()
         while not self.stop.is_set() and not self.network_ok():
             waited = True
-            log.warning("no connection, checking again in 10 s")
-            self.stop.wait(10)
+            offline = time.time() - down_since
+            if offline > self.max_offline:
+                log.error(
+                    "no internet for %.0f min, stopping. If DNS and ping to 8.8.8.8 fail on the whole"
+                    " server, the campus network has probably blocked it: ask the network admin.",
+                    offline / 60,
+                )
+                self.stop.set()
+                break
+            log.warning("no connection for %.0f s, checking again in 30 s", offline)
+            self.stop.wait(30)
         failed = list(self.robots_failed)
         with self.lock:
             if waited:
@@ -201,7 +255,7 @@ class Crawler:
             self.errors_in_a_row = 0
             self.online.set()
         if waited:
-            log.info("connection works again, continuing")
+            log.info("connection works again after %.0f s, continuing", time.time() - down_since)
         else:
             log.info("connection is fine, those were just broken sites")
 
@@ -211,8 +265,9 @@ class Crawler:
         if domain not in self.robots:
             rp = urllib.robotparser.RobotFileParser()
             failed = False
+            self.limiter.wait(self.stop)
             try:
-                r = self.session.get(f"{parts.scheme}://{domain}/robots.txt", timeout=15)
+                r = self.session.get(f"{parts.scheme}://{domain}/robots.txt", timeout=(5, 15))
                 if r.status_code == 200:
                     rp.parse(r.text.splitlines())
                 elif 400 <= r.status_code < 500:
@@ -222,6 +277,7 @@ class Crawler:
             except requests.RequestException:
                 rp.disallow_all = True
                 failed = True
+                self.note_fail()
             with self.lock:
                 self.robots[domain] = rp
                 self.crawl_delays[domain] = float(rp.crawl_delay(USER_AGENT) or 0)
@@ -239,10 +295,12 @@ class Crawler:
 
     def fetch(self, url):
         domain = urlparse(url).netloc.lower()
+        self.limiter.wait(self.stop)
         try:
-            r = self.session.get(url, timeout=20)
+            r = self.session.get(url, timeout=(5, 20))
         except requests.RequestException as e:
             log.info("error %s: %s: %s", url, type(e).__name__, str(e)[-120:])
+            self.note_fail()
             self.fail(domain)
             self.count_error()
             return None
@@ -250,8 +308,12 @@ class Crawler:
             with self.lock:
                 self.last_visit[domain] = time.time()
 
+        final = urlparse(r.url).netloc.lower()
         with self.lock:
             self.errors_in_a_row = 0
+            if final not in self.contacted:
+                self.contacted.add(final)
+                self.new_site_times.append(time.time())
 
         if r.status_code in (403, 429):
             log.warning("%d from %s", r.status_code, url)
@@ -339,10 +401,13 @@ class Crawler:
             with self.lock:
                 left = self.db.execute("SELECT COUNT(*) FROM queue WHERE done = 0").fetchone()[0]
                 active = len(self.in_flight)
+                new_last_min = len(self.new_site_times)
+                fails_last_min = len(self.fail_times)
             hours = max(time.time() - self.started, 1) / 3600
             log.info(
-                "visited=%d saved=%d in_queue=%d active_sites=%d speed=%.0f saved/hour",
-                visited, self.saved, left, active, self.saved / hours,
+                "visited=%d saved=%d in_queue=%d active_sites=%d speed=%.0f saved/hour"
+                " new_sites_last_min=%d failed_conns_last_min=%d",
+                visited, self.saved, left, active, self.saved / hours, new_last_min, fails_last_min,
             )
 
     def worker(self):
@@ -425,8 +490,21 @@ def main():
     parser.add_argument("--domain-delay", type=float, default=1.0, help="min seconds between requests to one site")
     parser.add_argument("--probe-url", default="https://pl.wikipedia.org/robots.txt",
                         help="page used to check whether the internet works after many errors in a row")
+    parser.add_argument("--max-rps", type=float, default=8.0,
+                        help="max requests per second over all threads")
+    parser.add_argument("--new-sites-per-min", type=int, default=15,
+                        help="max never-contacted sites started per minute; many new hosts look like a scan")
+    parser.add_argument("--max-fails-per-min", type=int, default=10,
+                        help="no new sites are started while this many connections failed in the last minute")
+    parser.add_argument("--max-offline-min", type=float, default=30,
+                        help="stop when the internet is unreachable for this many minutes")
     parser.add_argument("--log", help="write the log to this file")
     args = parser.parse_args()
+
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGHUP, _stop)
 
     logging.basicConfig(
         filename=args.log,
@@ -436,7 +514,8 @@ def main():
     with open(args.seeds, encoding="utf-8") as f:
         seeds = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
-    crawler = Crawler(args.db, args.delay, args.domain_delay, args.probe_url)
+    crawler = Crawler(args.db, args.delay, args.domain_delay, args.probe_url, args.max_rps,
+                      args.new_sites_per_min, args.max_offline_min, args.max_fails_per_min)
     try:
         crawler.run(seeds, args.hours, args.max_pages, args.threads)
     except KeyboardInterrupt:
