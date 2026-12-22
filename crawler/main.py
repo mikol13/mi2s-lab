@@ -25,6 +25,7 @@ except ImportError:
 USER_AGENT = "UniResearchBot/0.1 (student crawler, NCKU course; contact: 257209@edu.p.lodz.pl)"
 MIN_CHARS = 300
 MIN_POLISH_CONFIDENCE = 0.8
+MIN_LATIN_SHARE = 0.95
 MAX_PAGES_PER_DOMAIN = 3000
 MAX_FAILS_PER_DOMAIN = 5
 
@@ -39,6 +40,11 @@ BAD_URL = re.compile(
     r"|/(?:login|logout|register|cart|checkout|wp-login|logowanie|zaloguj|rejestracja|zarejestruj"
     r"|koszyk|zamowienie|platnosc|konto|moje-konto|profil|uzytkownik|user)(?:[/?#.]|$)",
     re.I,
+)
+
+WIKI_HOST = re.compile(
+    r"^([a-z0-9-]+)\.(?:m\.)?(?:wikipedia|wikibooks|wikisource|wikiquote|wikinews"
+    r"|wikiversity|wikivoyage|wiktionary)\.org$"
 )
 
 SPACE_BEFORE_PUNCT = re.compile(r"\s+([.,!?;:%)\]])")
@@ -100,9 +106,21 @@ def clean_text_spacing(text: str) -> str:
     return text.strip()
 
 
+def latin_share(text: str) -> float:
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return 0.0
+    return sum(ord(c) < 0x250 for c in letters) / len(letters)
+
+
+def foreign_wiki(domain: str) -> bool:
+    m = WIKI_HOST.match(domain)
+    return bool(m) and m.group(1) != "pl"
+
+
 class Crawler:
     def __init__(self, db_path, delay, domain_delay, probe_url, max_rps=8.0, new_sites_per_min=15,
-                 max_offline_min=30, max_fails_per_min=10):
+                 max_offline_min=30, tlds=("pl",), max_fails_per_min=10):
         self.db = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -118,6 +136,10 @@ class Crawler:
         self.max_fails_per_min = max_fails_per_min
         self.fail_times = []
         self.contacted = set()
+        self.tlds = tuple("." + t.lower().lstrip(".") for t in tlds if t)
+        self.extra_domains = set()
+        self.site_saved = {d.lower(): n for d, n in self.db.execute(
+            "SELECT domain, COUNT(*) FROM pages GROUP BY domain")}
         self.local = threading.local()
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -147,9 +169,19 @@ class Crawler:
             self.local.session = s
         return self.local.session
 
+    def domain_ok(self, domain):
+        if foreign_wiki(domain):
+            return False
+        host = domain.split(":")[0]
+        if not self.tlds or host.endswith(self.tlds):
+            return True
+        return domain in self.extra_domains or self.site_saved.get(domain, 0) > 0
+
     def add_url(self, url, depth):
         domain = urlparse(url).netloc.lower()
-        if not domain or self.queued.get(domain, 0) >= MAX_PAGES_PER_DOMAIN or domain in self.banned:
+        if not domain or domain in self.banned or not self.domain_ok(domain):
+            return
+        if self.queued.get(domain, 0) >= MAX_PAGES_PER_DOMAIN:
             return
         cur = self.db.execute(
             "INSERT OR IGNORE INTO queue (url, domain, depth) VALUES (?, ?, ?)",
@@ -179,6 +211,10 @@ class Crawler:
                 if row is None:
                     return None
                 domain = row[2].lower()
+                if not self.domain_ok(domain):
+                    self.db.execute("UPDATE queue SET done = 2 WHERE id = ?", (row[0],))
+                    self.db.commit()
+                    continue
                 if domain not in self.robots and not may_open_new:
                     deferred.append(row[2])
                     if len(deferred) >= 50:
@@ -337,11 +373,13 @@ class Crawler:
         paragraphs = [clean_text_spacing(p.get_text(" ", strip=True)) for p in soup.find_all("p")]
         text = "\n".join(p for p in paragraphs if len(p) >= 40)
         if len(text) < MIN_CHARS:
-            return False
+            return "too_short"
 
+        if latin_share(text[:3000]) < MIN_LATIN_SHARE:
+            return "not_latin"
         confidence = DETECTOR.compute_language_confidence(text[:3000], Language.POLISH)
         if confidence < MIN_POLISH_CONFIDENCE:
-            return False
+            return "not_polish"
 
         title = clean_text_spacing(soup.title.get_text(strip=True)) if soup.title and soup.title.string else None
         text_hash = hashlib.md5(" ".join(text.lower().split()).encode()).hexdigest()
@@ -362,7 +400,7 @@ class Crawler:
                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 ),
             )
-            return cur.rowcount > 0
+            return "saved" if cur.rowcount > 0 else "duplicate"
 
     def find_links(self, base_url, soup):
         links = []
@@ -371,6 +409,8 @@ class Crawler:
             if not url.startswith(("http://", "https://")):
                 continue
             if len(url) > 300 or BAD_URL.search(url) or urlparse(url).path.lower().endswith(SKIP_EXTENSIONS):
+                continue
+            if foreign_wiki(urlparse(url).netloc.lower()):
                 continue
             links.append(url)
         return links
@@ -384,14 +424,17 @@ class Crawler:
             visited = self.visited
 
         links = []
-        is_polish = False
+        status = None
         if r is not None:
             soup = BeautifulSoup(r.content, "html.parser")
             links = self.find_links(r.url, soup)
-            is_polish = self.save(r.url, soup)
+            status = self.save(r.url, soup)
 
+        is_polish = status == "saved"
         with self.lock:
             self.saved += is_polish
+            if is_polish:
+                self.site_saved[domain] = self.site_saved.get(domain, 0) + 1
             if r is not None and (is_polish or depth == 0):
                 for link in links:
                     self.add_url(link, depth + 1)
@@ -443,6 +486,7 @@ class Crawler:
 
     def run(self, seeds, hours, max_pages, n_threads):
         with self.lock:
+            self.extra_domains |= {urlparse(u).netloc.lower() for u in seeds}
             for url in seeds:
                 clean = urldefrag(url)[0]
                 if clean.startswith(("http://", "https://")) and len(clean) <= 300:
@@ -498,6 +542,9 @@ def main():
                         help="no new sites are started while this many connections failed in the last minute")
     parser.add_argument("--max-offline-min", type=float, default=30,
                         help="stop when the internet is unreachable for this many minutes")
+    parser.add_argument("--tlds", default="pl",
+                        help="comma-separated TLDs of sites to crawl (seeds and sites that already gave"
+                             " Polish pages are always allowed); empty = any site")
     parser.add_argument("--log", help="write the log to this file")
     args = parser.parse_args()
 
@@ -515,7 +562,8 @@ def main():
         seeds = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
     crawler = Crawler(args.db, args.delay, args.domain_delay, args.probe_url, args.max_rps,
-                      args.new_sites_per_min, args.max_offline_min, args.max_fails_per_min)
+                      args.new_sites_per_min, args.max_offline_min, args.tlds.split(","),
+                      args.max_fails_per_min)
     try:
         crawler.run(seeds, args.hours, args.max_pages, args.threads)
     except KeyboardInterrupt:
