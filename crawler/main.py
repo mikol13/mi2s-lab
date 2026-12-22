@@ -1,8 +1,11 @@
 import argparse
+import gzip
 import hashlib
+import html
 import logging
 import re
 import signal
+import socket
 import sqlite3
 import threading
 import time
@@ -27,7 +30,18 @@ MIN_CHARS = 300
 MIN_POLISH_CONFIDENCE = 0.8
 MIN_LATIN_SHARE = 0.95
 MAX_PAGES_PER_DOMAIN = 3000
+GOOD_SITE_CAP = 50000
+GOOD_SITE_MIN_SAVED = 20
+GOOD_SITE_MIN_YIELD = 0.4
+DOMAIN_REFRESH_S = 30
+SITEMAP_MAX_FILES = 10
+SITEMAP_MAX_BYTES = 30_000_000
+SITEMAP_SKIP = re.compile(r"image|video|tag|categor|kategori|author|autor", re.I)
+SITEMAP_LOC = re.compile(rb"<loc>\s*(?:<!\[CDATA\[)?\s*([^<\]\s]+)", re.I)
 MAX_FAILS_PER_DOMAIN = 5
+MAX_RETRIES = 2
+DNS_TTL = 3600
+DNS_FAIL_TTL = 3600
 
 SKIP_EXTENSIONS = (
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".zip", ".rar", ".7z",
@@ -76,11 +90,52 @@ CREATE TABLE IF NOT EXISTS queue (
     depth INTEGER NOT NULL,
     done INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS sitemaps (
+    domain TEXT PRIMARY KEY,
+    fetched_at TEXT NOT NULL,
+    n_files INTEGER NOT NULL,
+    n_new_urls INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_queue_todo ON queue(done, depth, id);
+CREATE INDEX IF NOT EXISTS idx_queue_domain_todo ON queue(domain, done, depth, id);
 CREATE INDEX IF NOT EXISTS idx_pages_domain ON pages(domain);
 """
 
 log = logging.getLogger("crawler")
+
+_original_getaddrinfo = socket.getaddrinfo
+_dns_cache = {}
+_dns_failed = {}
+
+
+def _cached_getaddrinfo(host, port, *args, **kwargs):
+    key = (host, port, args, tuple(sorted(kwargs.items())))
+    now = time.time()
+    hit = _dns_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    if _dns_failed.get(host, 0) > now:
+        raise socket.gaierror(socket.EAI_NONAME, "cached DNS failure")
+    try:
+        result = _original_getaddrinfo(host, port, *args, **kwargs)
+    except socket.gaierror:
+        _dns_failed[host] = now + DNS_FAIL_TTL
+        raise
+    _dns_cache[key] = (now + DNS_TTL, result)
+    return result
+
+
+socket.getaddrinfo = _cached_getaddrinfo
+
+
+DEAD_HOST_HINTS = ("NameResolution", "Name or service not known", "cached DNS failure",
+                   "Connection refused", "No route to host", "Network is unreachable")
+
+
+def is_dead_host_error(e: Exception) -> bool:
+    if isinstance(e, (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError)):
+        return True
+    return isinstance(e, requests.exceptions.ConnectionError) and any(h in str(e) for h in DEAD_HOST_HINTS)
 
 
 class RateLimiter:
@@ -118,28 +173,35 @@ def foreign_wiki(domain: str) -> bool:
     return bool(m) and m.group(1) != "pl"
 
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 class Crawler:
     def __init__(self, db_path, delay, domain_delay, probe_url, max_rps=8.0, new_sites_per_min=15,
-                 max_offline_min=30, tlds=("pl",), max_fails_per_min=10):
+                 batch=50, max_offline_min=30, site_caps=None, use_sitemaps=True,
+                 tlds=("pl",), max_fails_per_min=10):
         self.db = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.executescript(SCHEMA)
+        try:
+            self.db.execute("ALTER TABLE queue ADD COLUMN tries INTEGER NOT NULL DEFAULT 0")
+            self.db.commit()
+        except sqlite3.OperationalError:
+            pass
         self.delay = delay
         self.domain_delay = domain_delay
         self.probe_url = probe_url
         self.limiter = RateLimiter(max_rps)
         self.new_sites_per_min = new_sites_per_min
         self.new_site_times = []
+        self.batch = batch
         self.max_offline = max_offline_min * 60
-        self.max_fails_per_min = max_fails_per_min
-        self.fail_times = []
-        self.contacted = set()
-        self.tlds = tuple("." + t.lower().lstrip(".") for t in tlds if t)
-        self.extra_domains = set()
-        self.site_saved = {d.lower(): n for d, n in self.db.execute(
-            "SELECT domain, COUNT(*) FROM pages GROUP BY domain")}
+        self.site_caps = site_caps or {}
+        self.use_sitemaps = use_sitemaps
+        self.sitemaps_done = {d for (d,) in self.db.execute("SELECT domain FROM sitemaps")}
         self.local = threading.local()
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -157,6 +219,18 @@ class Crawler:
         self.saved = 0
         self.started = time.time()
         self.queued = dict(self.db.execute("SELECT domain, COUNT(*) FROM queue GROUP BY domain"))
+
+        self.tlds = tuple("." + t.lower().lstrip(".") for t in tlds if t)
+        self.max_fails_per_min = max_fails_per_min
+        self.fail_times = []
+        self.contacted = set()
+        self.site_saved = {d.lower(): n for d, n in self.db.execute(
+            "SELECT domain, COUNT(*) FROM pages GROUP BY domain")}
+        self.site_fetched = {}
+        self.extra_domains = set(self.site_caps)
+        self.candidates = []
+        self.todo_count = {}
+        self.refreshed_at = 0.0
 
     @property
     def session(self):
@@ -177,85 +251,201 @@ class Crawler:
             return True
         return domain in self.extra_domains or self.site_saved.get(domain, 0) > 0
 
+    def is_good(self, domain):
+        saved = self.site_saved.get(domain, 0)
+        fetched = max(self.site_fetched.get(domain, 0), saved)
+        return saved >= GOOD_SITE_MIN_SAVED and saved / fetched >= GOOD_SITE_MIN_YIELD
+
     def add_url(self, url, depth):
         domain = urlparse(url).netloc.lower()
         if not domain or domain in self.banned or not self.domain_ok(domain):
-            return
-        if self.queued.get(domain, 0) >= MAX_PAGES_PER_DOMAIN:
-            return
+            return False
+        if self.queued.get(domain, 0) >= self.cap(domain):
+            return False
         cur = self.db.execute(
             "INSERT OR IGNORE INTO queue (url, domain, depth) VALUES (?, ?, ?)",
             (url, domain, depth),
         )
         if cur.rowcount:
             self.queued[domain] = self.queued.get(domain, 0) + 1
+            if domain in self.todo_count:
+                self.todo_count[domain] += 1
+            return True
+        return False
 
-    def next_url(self):
+    def cap(self, domain):
+        if domain in self.site_caps:
+            return self.site_caps[domain]
+        return GOOD_SITE_CAP if self.is_good(domain) else MAX_PAGES_PER_DOMAIN
+
+    def polite_wait(self, domain):
+        with self.lock:
+            wait = self.last_visit.get(domain, 0) + self.wait_for(domain) - time.time()
+        if wait > 0:
+            self.stop.wait(wait)
+
+    def fetch_sitemap(self, url, domain):
+        self.polite_wait(domain)
+        self.limiter.wait(self.stop)
+        try:
+            r = self.session.get(url, timeout=(5, 30))
+        except requests.RequestException as e:
+            log.info("sitemap error %s: %s", url, type(e).__name__)
+            return None
+        finally:
+            with self.lock:
+                self.last_visit[domain] = time.time()
+        if r.status_code != 200 or len(r.content) > SITEMAP_MAX_BYTES:
+            return None
+        data = r.content
+        if data[:2] == b"\x1f\x8b":
+            try:
+                data = gzip.decompress(data)
+            except (OSError, EOFError):
+                return None
+        return data
+
+    def load_sitemaps(self, domain, scheme):
+        with self.lock:
+            if domain in self.sitemaps_done:
+                return
+            self.sitemaps_done.add(domain)
+            rp = self.robots.get(domain)
+        todo = list((rp.site_maps() if rp else None) or [f"{scheme}://{domain}/sitemap.xml"])
+        seen, files, added = set(), 0, 0
+        while todo and files < SITEMAP_MAX_FILES and not self.stop.is_set():
+            sm = todo.pop(0)
+            if sm in seen:
+                continue
+            seen.add(sm)
+            data = self.fetch_sitemap(sm, domain)
+            files += 1
+            if not data:
+                continue
+            locs = [html.unescape(m.decode("utf-8", "ignore")) for m in SITEMAP_LOC.findall(data)]
+            if b"<sitemapindex" in data[:5000].lower():
+                todo += [u for u in locs if not SITEMAP_SKIP.search(urlparse(u).path)]
+                continue
+            with self.lock:
+                for u in locs:
+                    if self.queued.get(domain, 0) >= self.cap(domain):
+                        break
+                    u = urldefrag(u)[0]
+                    p = urlparse(u)
+                    if p.scheme not in ("http", "https") or p.netloc.lower() != domain or len(u) > 300:
+                        continue
+                    if BAD_URL.search(u) or p.path.lower().endswith(SKIP_EXTENSIONS):
+                        continue
+                    added += self.add_url(u, 1)
+                self.db.commit()
+            if self.queued.get(domain, 0) >= self.cap(domain):
+                break
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO sitemaps VALUES (?, ?, ?, ?)",
+                            (domain, utc_now(), files, added))
+            self.db.commit()
+        if added:
+            log.info("sitemap %s: %d new URLs from %d files", domain, added, files)
+
+    def requeue_locked(self, qid, count_try=True):
+        self.db.execute(
+            "UPDATE queue SET done = 0, tries = tries + ? WHERE id = ? AND tries < ?",
+            (int(count_try), qid, MAX_RETRIES),
+        )
+
+    def next_batch(self):
         with self.lock:
             now = time.time()
-            busy = [d for d, t in list(self.last_visit.items()) if now - t < self.wait_for(d)]
-            busy += list(self.banned)
-            busy += list(self.in_flight)
-            busy = list(dict.fromkeys(busy))
+            if now - self.refreshed_at > DOMAIN_REFRESH_S:
+                self.refresh_candidates_locked()
             self.new_site_times = [t for t in self.new_site_times if now - t < 60]
             self.fail_times = [t for t in self.fail_times if now - t < 60]
             may_open_new = (len(self.new_site_times) < self.new_sites_per_min
                             and len(self.fail_times) < self.max_fails_per_min)
-            deferred = []
-            while True:
-                skip = busy + deferred
-                sql = "SELECT id, url, domain, depth FROM queue WHERE done = 0"
-                if skip:
-                    sql += f" AND domain NOT IN ({','.join('?' * len(skip))})"
-                row = self.db.execute(sql + " ORDER BY depth, id LIMIT 1", skip).fetchone()
-                if row is None:
-                    return None
-                domain = row[2].lower()
-                if not self.domain_ok(domain):
-                    self.db.execute("UPDATE queue SET done = 2 WHERE id = ?", (row[0],))
-                    self.db.commit()
+            for stored in self.candidates:
+                d = stored.lower()
+                if self.todo_count.get(stored, 0) <= 0 or d in self.banned or d in self.in_flight:
                     continue
-                if domain not in self.robots and not may_open_new:
-                    deferred.append(row[2])
-                    if len(deferred) >= 50:
-                        return None
+                if now - self.last_visit.get(d, 0) < self.wait_for(d):
                     continue
-                self.db.execute("UPDATE queue SET done = 1 WHERE id = ?", (row[0],))
+                if d not in self.robots and not may_open_new:
+                    continue
+                batch = self.db.execute(
+                    "SELECT id, url, depth FROM queue WHERE domain = ? AND done = 0"
+                    " ORDER BY depth, id LIMIT ?", (stored, self.batch),
+                ).fetchall()
+                if not batch:
+                    self.todo_count[stored] = 0
+                    continue
+                self.db.executemany("UPDATE queue SET done = 1 WHERE id = ?", [(r[0],) for r in batch])
                 self.db.commit()
-                self.in_flight.add(domain)
-                if domain not in self.robots and domain not in self.contacted:
+                self.todo_count[stored] -= len(batch)
+                self.in_flight.add(d)
+                if d not in self.robots and d not in self.contacted:
                     self.new_site_times.append(now)
-                self.contacted.add(domain)
-                return (row[0], row[1], domain, row[3])
+                self.contacted.add(d)
+                return d, batch
+            return None
 
-    def nothing_left(self):
-        with self.lock:
-            banned = list(self.banned)
-            sql = "SELECT 1 FROM queue WHERE done = 0"
-            if banned:
-                sql += f" AND domain NOT IN ({','.join('?' * len(banned))})"
-            todo = self.db.execute(sql + " LIMIT 1", banned).fetchone()
-            return todo is None and not self.in_flight
-
-    def wait_for(self, domain):
-        return max(self.domain_delay, self.crawl_delays.get(domain, 0.0))
-
-    def fail(self, domain):
-        with self.lock:
-            self.fails[domain] = self.fails.get(domain, 0) + 1
-            if self.fails[domain] >= MAX_FAILS_PER_DOMAIN and domain not in self.banned:
-                log.warning("skipping %s from now on", domain)
-                self.banned.add(domain)
+    def refresh_candidates_locked(self):
+        rows = self.db.execute(
+            "SELECT domain, MIN(depth), COUNT(*) FROM queue WHERE done = 0 GROUP BY domain"
+        ).fetchall()
+        scored = []
+        self.todo_count = {}
+        for stored, depth, n in rows:
+            d = stored.lower()
+            if d in self.banned or not self.domain_ok(d):
+                continue
+            saved = self.site_saved.get(d, 0)
+            fetched = max(self.site_fetched.get(d, 0), saved, 1)
+            good = 0 if self.is_good(d) else 1
+            scored.append((good, depth, -saved / fetched, stored))
+            self.todo_count[stored] = n
+        scored.sort()
+        self.candidates = [s[-1] for s in scored]
+        self.refreshed_at = time.time()
 
     def note_fail(self):
         with self.lock:
             self.fail_times.append(time.time())
 
+    def release_batch(self, rows):
+        if not rows:
+            return
+        with self.lock:
+            self.db.executemany("UPDATE queue SET done = 0 WHERE id = ?", [(r[0],) for r in rows])
+            self.db.commit()
+
+    def nothing_left(self):
+        with self.lock:
+            if self.in_flight or time.time() - self.refreshed_at < DOMAIN_REFRESH_S:
+                return False
+            self.refresh_candidates_locked()
+            return not any(self.todo_count.get(s, 0) > 0 for s in self.candidates)
+
+    def wait_for(self, domain):
+        return max(self.domain_delay, self.crawl_delays.get(domain, 0.0))
+
+    def fail(self, domain, dead=False):
+        with self.lock:
+            self.fails[domain] = MAX_FAILS_PER_DOMAIN if dead else self.fails.get(domain, 0) + 1
+            if self.fails[domain] >= MAX_FAILS_PER_DOMAIN and domain not in self.banned:
+                log.warning("skipping %s from now on", domain)
+                self.banned.add(domain)
+
     def network_ok(self):
+        host = urlparse(self.probe_url).hostname
+        try:
+            _original_getaddrinfo(host, 443)
+        except OSError as e:
+            log.warning("DNS cannot resolve %s (%s)", host, e)
+            return False
         try:
             r = requests.get(self.probe_url, timeout=10, headers={"User-Agent": USER_AGENT})
             return r.status_code < 500
-        except requests.RequestException:
+        except requests.RequestException as e:
+            log.warning("DNS works but %s is unreachable (%s)", self.probe_url, type(e).__name__)
             return False
 
     def count_error(self):
@@ -283,6 +473,7 @@ class Crawler:
         failed = list(self.robots_failed)
         with self.lock:
             if waited:
+                _dns_failed.clear()
                 self.fails.clear()
                 self.banned.clear()
                 for domain in failed:
@@ -310,17 +501,19 @@ class Crawler:
                     rp.allow_all = True
                 else:
                     rp.disallow_all = True
-            except requests.RequestException:
+            except requests.RequestException as e:
                 rp.disallow_all = True
                 failed = True
                 self.note_fail()
+                if is_dead_host_error(e):
+                    self.fail(domain, dead=True)
             with self.lock:
                 self.robots[domain] = rp
                 self.crawl_delays[domain] = float(rp.crawl_delay(USER_AGENT) or 0)
                 self.last_visit[domain] = time.time()
-            if failed:
-                with self.lock:
+                if failed:
                     self.robots_failed.add(domain)
+            if failed:
                 self.count_error()
             else:
                 with self.lock:
@@ -335,37 +528,38 @@ class Crawler:
         try:
             r = self.session.get(url, timeout=(5, 20))
         except requests.RequestException as e:
-            log.info("error %s: %s: %s", url, type(e).__name__, str(e)[-120:])
-            self.note_fail()
-            self.fail(domain)
-            self.count_error()
-            return None
-        finally:
             with self.lock:
                 self.last_visit[domain] = time.time()
+            log.info("error %s: %s: %s", url, type(e).__name__, str(e)[-120:])
+            self.note_fail()
+            self.fail(domain, dead=is_dead_host_error(e))
+            self.count_error()
+            return None, f"error_{type(e).__name__}", None
 
         final = urlparse(r.url).netloc.lower()
         with self.lock:
+            self.last_visit[domain] = time.time()
             self.errors_in_a_row = 0
             if final not in self.contacted:
                 self.contacted.add(final)
                 self.new_site_times.append(time.time())
 
-        if r.status_code in (403, 429):
-            log.warning("%d from %s", r.status_code, url)
+        code = r.status_code
+        if code in (403, 429):
+            log.warning("%d from %s", code, url)
             self.fail(domain)
-            if r.status_code == 429:
+            if code == 429:
                 self.stop.wait(60)
-            return None
-        if r.status_code != 200:
-            return None
+            return None, f"http_{code}", code
+        if code != 200:
+            return None, f"http_{code}", code
         with self.lock:
             self.fails[domain] = 0
         if "text/html" not in r.headers.get("Content-Type", "").lower():
-            return None
+            return None, "not_html", code
         if len(r.content) > 5_000_000:
-            return None
-        return r
+            return None, "too_big", code
+        return r, "ok", code
 
     def save(self, url, soup):
         for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "aside", "form"]):
@@ -388,17 +582,8 @@ class Crawler:
             cur = self.db.execute(
                 "INSERT OR IGNORE INTO pages (url, domain, title, text, n_chars, n_words, polish_confidence,"
                 " text_hash, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    url,
-                    domain,
-                    title,
-                    text,
-                    len(text),
-                    len(text.split()),
-                    round(confidence, 4),
-                    text_hash,
-                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                ),
+                (url, domain, title, text, len(text), len(text.split()), round(confidence, 4),
+                 text_hash, utc_now()),
             )
             return "saved" if cur.rowcount > 0 else "duplicate"
 
@@ -415,16 +600,24 @@ class Crawler:
             links.append(url)
         return links
 
-    def handle(self, url, domain, depth):
-        if domain in self.banned or not self.allowed(url):
+    def handle(self, qid, url, domain, depth):
+        if domain in self.banned:
             return
-        r = self.fetch(url)
+        if foreign_wiki(domain):
+            return
+        if not self.allowed(url):
+            with self.lock:
+                if domain in self.robots_failed:
+                    self.requeue_locked(qid)
+                self.db.commit()
+            return
+
+        r, status, code = self.fetch(url)
         with self.lock:
             self.visited += 1
             visited = self.visited
 
         links = []
-        status = None
         if r is not None:
             soup = BeautifulSoup(r.content, "html.parser")
             links = self.find_links(r.url, soup)
@@ -433,11 +626,15 @@ class Crawler:
         is_polish = status == "saved"
         with self.lock:
             self.saved += is_polish
+            if code is not None:
+                self.site_fetched[domain] = self.site_fetched.get(domain, 0) + 1
             if is_polish:
                 self.site_saved[domain] = self.site_saved.get(domain, 0) + 1
             if r is not None and (is_polish or depth == 0):
                 for link in links:
                     self.add_url(link, depth + 1)
+            if status.startswith("error_"):
+                self.requeue_locked(qid)
             self.db.commit()
 
         if visited % 50 == 0:
@@ -452,19 +649,20 @@ class Crawler:
                 " new_sites_last_min=%d failed_conns_last_min=%d",
                 visited, self.saved, left, active, self.saved / hours, new_last_min, fails_last_min,
             )
+        return status
 
     def worker(self):
         while not self.stop.is_set():
             if not self.online.wait(1):
                 continue
             try:
-                row = self.next_url()
-                empty = row is None and self.nothing_left()
+                claimed = self.next_batch()
+                empty = claimed is None and self.nothing_left()
             except Exception:
-                log.exception("could not get the next url")
+                log.exception("could not get the next site")
                 time.sleep(1)
                 continue
-            if row is None:
+            if claimed is None:
                 if empty:
                     log.info("queue is empty")
                     self.stop.set()
@@ -472,17 +670,37 @@ class Crawler:
                 time.sleep(0.5)
                 continue
 
-            qid, url, domain, depth = row
+            domain, rows = claimed
+            done = 0
             try:
-                self.handle(url, domain, depth)
-            except Exception:
-                log.exception("unexpected error on %s", url)
+                for qid, url, depth in rows:
+                    if self.stop.is_set() or not self.online.is_set():
+                        break
+                    if domain in self.banned or domain in self.robots_failed:
+                        break
+                    self.polite_wait(domain)
+                    status = None
+                    try:
+                        status = self.handle(qid, url, domain, depth)
+                    except Exception:
+                        log.exception("unexpected error on %s", url)
+                    done += 1
+                    if (status == "saved" and self.use_sitemaps and domain not in self.sitemaps_done
+                            and self.is_good(domain)):
+                        try:
+                            self.load_sitemaps(domain, urlparse(url).scheme)
+                        except Exception:
+                            log.exception("sitemap failed for %s", domain)
+                    with self.lock:
+                        self.last_visit[domain] = time.time()
+                    if self.delay:
+                        self.stop.wait(self.delay)
             finally:
+                if domain not in self.banned:
+                    self.release_batch(rows[done:])
                 with self.lock:
                     self.last_visit[domain] = time.time()
                     self.in_flight.discard(domain)
-            if self.delay:
-                time.sleep(self.delay)
 
     def run(self, seeds, hours, max_pages, n_threads):
         with self.lock:
@@ -529,22 +747,29 @@ def main():
     parser.add_argument("--max-pages", type=int, default=0, help="stop after this many pages, 0 = no limit")
     parser.add_argument("--db", default="polish_corpus.db")
     parser.add_argument("--seeds", default="seeds.txt")
-    parser.add_argument("--threads", type=int, default=32, help="number of worker threads, each works on a different site")
+    parser.add_argument("--threads", type=int, default=48,
+                        help="worker threads, each on a different site; --max-rps caps the traffic,"
+                             " threads only cover slow sites")
     parser.add_argument("--delay", type=float, default=0.0, help="seconds each thread sleeps after every request")
     parser.add_argument("--domain-delay", type=float, default=1.0, help="min seconds between requests to one site")
     parser.add_argument("--probe-url", default="https://pl.wikipedia.org/robots.txt",
                         help="page used to check whether the internet works after many errors in a row")
     parser.add_argument("--max-rps", type=float, default=8.0,
-                        help="max requests per second over all threads")
+                        help="max requests per second over all threads. 1M pages in 6 days needs"
+                             " ~1.9 saved/s; about half of the fetched pages are saved")
     parser.add_argument("--new-sites-per-min", type=int, default=15,
                         help="max never-contacted sites started per minute; many new hosts look like a scan")
     parser.add_argument("--max-fails-per-min", type=int, default=10,
                         help="no new sites are started while this many connections failed in the last minute")
+    parser.add_argument("--tlds", default="pl",
+                        help="comma-separated TLDs of sites to crawl (seeds, big sites and sites that"
+                             " already gave Polish pages are always allowed); empty = any site")
+    parser.add_argument("--batch", type=int, default=50, help="URLs a thread takes from one site before moving on")
     parser.add_argument("--max-offline-min", type=float, default=30,
                         help="stop when the internet is unreachable for this many minutes")
-    parser.add_argument("--tlds", default="pl",
-                        help="comma-separated TLDs of sites to crawl (seeds and sites that already gave"
-                             " Polish pages are always allowed); empty = any site")
+    parser.add_argument("--big-sites", default="big_sites.txt",
+                        help="file with 'domain max_urls' per line: sites allowed more than the default 3000 URLs")
+    parser.add_argument("--no-sitemaps", action="store_true", help="do not read sitemaps")
     parser.add_argument("--log", help="write the log to this file")
     args = parser.parse_args()
 
@@ -561,8 +786,20 @@ def main():
     with open(args.seeds, encoding="utf-8") as f:
         seeds = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
+    site_caps = {}
+    try:
+        with open(args.big_sites, encoding="utf-8") as f:
+            for line in f:
+                parts = line.split("#")[0].split()
+                if parts:
+                    site_caps[parts[0].lower()] = int(parts[1]) if len(parts) > 1 else 30000
+    except FileNotFoundError:
+        pass
+    log.info("%d sites with a raised URL limit", len(site_caps))
+
     crawler = Crawler(args.db, args.delay, args.domain_delay, args.probe_url, args.max_rps,
-                      args.new_sites_per_min, args.max_offline_min, args.tlds.split(","),
+                      args.new_sites_per_min, args.batch, args.max_offline_min,
+                      site_caps, not args.no_sitemaps, args.tlds.split(","),
                       args.max_fails_per_min)
     try:
         crawler.run(seeds, args.hours, args.max_pages, args.threads)
