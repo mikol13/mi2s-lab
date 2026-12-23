@@ -90,6 +90,18 @@ CREATE TABLE IF NOT EXISTS queue (
     depth INTEGER NOT NULL,
     done INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS visits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    http_code INTEGER,
+    n_bytes INTEGER,
+    fetch_ms REAL,
+    process_ms REAL,
+    cpu_ms REAL
+);
 CREATE TABLE IF NOT EXISTS sitemaps (
     domain TEXT PRIMARY KEY,
     fetched_at TEXT NOT NULL,
@@ -99,6 +111,7 @@ CREATE TABLE IF NOT EXISTS sitemaps (
 CREATE INDEX IF NOT EXISTS idx_queue_todo ON queue(done, depth, id);
 CREATE INDEX IF NOT EXISTS idx_queue_domain_todo ON queue(domain, done, depth, id);
 CREATE INDEX IF NOT EXISTS idx_pages_domain ON pages(domain);
+CREATE INDEX IF NOT EXISTS idx_visits_time ON visits(started_at);
 """
 
 log = logging.getLogger("crawler")
@@ -180,7 +193,7 @@ def utc_now() -> str:
 class Crawler:
     def __init__(self, db_path, delay, domain_delay, probe_url, max_rps=8.0, new_sites_per_min=15,
                  batch=50, max_offline_min=30, site_caps=None, use_sitemaps=True,
-                 tlds=("pl",), max_fails_per_min=10):
+                 tlds=("pl",), max_fails_per_min=10, target=1_000_000):
         self.db = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -217,6 +230,9 @@ class Crawler:
         self.errors_in_a_row = 0
         self.visited = 0
         self.saved = 0
+        self.fetch_ms_sum = 0.0
+        self.process_ms_sum = 0.0
+        self.processed = 0
         self.started = time.time()
         self.queued = dict(self.db.execute("SELECT domain, COUNT(*) FROM queue GROUP BY domain"))
 
@@ -224,9 +240,14 @@ class Crawler:
         self.max_fails_per_min = max_fails_per_min
         self.fail_times = []
         self.contacted = set()
+        self.target = target
+        self.pages_at_start = self.db.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
         self.site_saved = {d.lower(): n for d, n in self.db.execute(
             "SELECT domain, COUNT(*) FROM pages GROUP BY domain")}
         self.site_fetched = {}
+        for d, n in self.db.execute(
+                "SELECT domain, COUNT(*) FROM visits WHERE http_code IS NOT NULL GROUP BY domain"):
+            self.site_fetched[d.lower()] = self.site_fetched.get(d.lower(), 0) + n
         self.extra_domains = set(self.site_caps)
         self.candidates = []
         self.todo_count = {}
@@ -351,6 +372,17 @@ class Crawler:
         self.db.execute(
             "UPDATE queue SET done = 0, tries = tries + ? WHERE id = ? AND tries < ?",
             (int(count_try), qid, MAX_RETRIES),
+        )
+
+    def record_visit_locked(self, url, domain, started, status, code=None, n_bytes=None,
+                            fetch_ms=None, process_ms=None, cpu_ms=None):
+        self.db.execute(
+            "INSERT INTO visits (url, domain, started_at, status, http_code, n_bytes, fetch_ms,"
+            " process_ms, cpu_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (url, domain, started, status, code, n_bytes,
+             None if fetch_ms is None else round(fetch_ms, 1),
+             None if process_ms is None else round(process_ms, 1),
+             None if cpu_ms is None else round(cpu_ms, 1)),
         )
 
     def next_batch(self):
@@ -525,16 +557,19 @@ class Crawler:
     def fetch(self, url):
         domain = urlparse(url).netloc.lower()
         self.limiter.wait(self.stop)
+        t0 = time.perf_counter()
         try:
             r = self.session.get(url, timeout=(5, 20))
         except requests.RequestException as e:
+            fetch_ms = (time.perf_counter() - t0) * 1000
             with self.lock:
                 self.last_visit[domain] = time.time()
             log.info("error %s: %s: %s", url, type(e).__name__, str(e)[-120:])
             self.note_fail()
             self.fail(domain, dead=is_dead_host_error(e))
             self.count_error()
-            return None, f"error_{type(e).__name__}", None
+            return None, f"error_{type(e).__name__}", None, fetch_ms
+        fetch_ms = (time.perf_counter() - t0) * 1000
 
         final = urlparse(r.url).netloc.lower()
         with self.lock:
@@ -550,16 +585,16 @@ class Crawler:
             self.fail(domain)
             if code == 429:
                 self.stop.wait(60)
-            return None, f"http_{code}", code
+            return None, f"http_{code}", code, fetch_ms
         if code != 200:
-            return None, f"http_{code}", code
+            return None, f"http_{code}", code, fetch_ms
         with self.lock:
             self.fails[domain] = 0
         if "text/html" not in r.headers.get("Content-Type", "").lower():
-            return None, "not_html", code
+            return None, "not_html", code, fetch_ms
         if len(r.content) > 5_000_000:
-            return None, "too_big", code
-        return r, "ok", code
+            return None, "too_big", code, fetch_ms
+        return r, "ok", code, fetch_ms
 
     def save(self, url, soup):
         for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "aside", "form"]):
@@ -601,27 +636,42 @@ class Crawler:
         return links
 
     def handle(self, qid, url, domain, depth):
+        started = utc_now()
         if domain in self.banned:
+            with self.lock:
+                self.record_visit_locked(url, domain, started, "skipped_dead_site")
+                self.db.commit()
             return
         if foreign_wiki(domain):
+            with self.lock:
+                self.record_visit_locked(url, domain, started, "skipped_foreign_wiki")
+                self.db.commit()
             return
         if not self.allowed(url):
             with self.lock:
-                if domain in self.robots_failed:
+                unreachable = domain in self.robots_failed
+                if unreachable:
                     self.requeue_locked(qid)
+                status = "robots_unreachable" if unreachable else "robots_disallowed"
+                self.record_visit_locked(url, domain, started, status)
                 self.db.commit()
             return
 
-        r, status, code = self.fetch(url)
+        started = utc_now()
+        r, status, code, fetch_ms = self.fetch(url)
         with self.lock:
             self.visited += 1
             visited = self.visited
 
         links = []
+        process_ms = cpu_ms = None
         if r is not None:
-            soup = BeautifulSoup(r.content, "html.parser")
+            t0, c0 = time.perf_counter(), time.thread_time()
+            soup = BeautifulSoup(r.content, "lxml")
             links = self.find_links(r.url, soup)
             status = self.save(r.url, soup)
+            process_ms = (time.perf_counter() - t0) * 1000
+            cpu_ms = (time.thread_time() - c0) * 1000
 
         is_polish = status == "saved"
         with self.lock:
@@ -630,24 +680,38 @@ class Crawler:
                 self.site_fetched[domain] = self.site_fetched.get(domain, 0) + 1
             if is_polish:
                 self.site_saved[domain] = self.site_saved.get(domain, 0) + 1
+            self.fetch_ms_sum += fetch_ms
+            if process_ms is not None:
+                self.process_ms_sum += process_ms
+                self.processed += 1
             if r is not None and (is_polish or depth == 0):
                 for link in links:
                     self.add_url(link, depth + 1)
             if status.startswith("error_"):
                 self.requeue_locked(qid)
+            self.record_visit_locked(url, domain, started, status, code,
+                                     None if r is None else len(r.content),
+                                     fetch_ms, process_ms, cpu_ms)
             self.db.commit()
 
         if visited % 50 == 0:
             with self.lock:
                 left = self.db.execute("SELECT COUNT(*) FROM queue WHERE done = 0").fetchone()[0]
                 active = len(self.in_flight)
+                avg_fetch = self.fetch_ms_sum / max(self.visited, 1)
+                avg_process = self.process_ms_sum / max(self.processed, 1)
                 new_last_min = len(self.new_site_times)
                 fails_last_min = len(self.fail_times)
             hours = max(time.time() - self.started, 1) / 3600
+            speed = self.saved / hours
+            total = self.pages_at_start + self.saved
+            eta_days = (self.target - total) / speed / 24 if speed and total < self.target else 0
             log.info(
-                "visited=%d saved=%d in_queue=%d active_sites=%d speed=%.0f saved/hour"
+                "visited=%d saved=%d total_pages=%d/%d eta=%.1f days in_queue=%d active_sites=%d"
+                " speed=%.0f saved/hour avg_fetch=%.0fms avg_process=%.0fms"
                 " new_sites_last_min=%d failed_conns_last_min=%d",
-                visited, self.saved, left, active, self.saved / hours, new_last_min, fails_last_min,
+                visited, self.saved, total, self.target, eta_days, left, active, speed,
+                avg_fetch, avg_process, new_last_min, fails_last_min,
             )
         return status
 
@@ -764,6 +828,8 @@ def main():
     parser.add_argument("--tlds", default="pl",
                         help="comma-separated TLDs of sites to crawl (seeds, big sites and sites that"
                              " already gave Polish pages are always allowed); empty = any site")
+    parser.add_argument("--target", type=int, default=1_000_000,
+                        help="pages wanted in the database; only used for the ETA in the log")
     parser.add_argument("--batch", type=int, default=50, help="URLs a thread takes from one site before moving on")
     parser.add_argument("--max-offline-min", type=float, default=30,
                         help="stop when the internet is unreachable for this many minutes")
@@ -800,7 +866,7 @@ def main():
     crawler = Crawler(args.db, args.delay, args.domain_delay, args.probe_url, args.max_rps,
                       args.new_sites_per_min, args.batch, args.max_offline_min,
                       site_caps, not args.no_sitemaps, args.tlds.split(","),
-                      args.max_fails_per_min)
+                      args.max_fails_per_min, args.target)
     try:
         crawler.run(seeds, args.hours, args.max_pages, args.threads)
     except KeyboardInterrupt:
